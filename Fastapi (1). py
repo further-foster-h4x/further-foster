@@ -1,0 +1,220 @@
+from fastapi import FastAPI, Request
+from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+import time
+import json
+
+app = FastAPI()
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+latest_screen_data = {}
+pending_command = {}
+
+WEB_UI = """
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Phone Remote Controller (FastAPI Ultimate)</title>
+    <style>
+        body { background-color: #1e272e; color: white; font-family: Arial, sans-serif; text-align: center; margin: 0; padding: 10px; }
+        #app-header { background: #2f3542; padding: 10px; font-weight: bold; font-size: 14px; border-radius: 10px; max-width: 380px; margin: 0 auto 10px auto; color: #00d2d3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .phone-container { display: flex; flex-direction: column; align-items: center; justify-content: center; }
+        .phone-frame { width: 360px; height: 740px; background: #000; border: 12px solid #2f3542; border-radius: 30px; margin: 0 auto; position: relative; box-shadow: 0 10px 30px rgba(0,0,0,0.5); display: flex; flex-direction: column; overflow: hidden; user-select: none; }
+        #screen-area { flex: 1; background: #ffffff; position: relative; cursor: pointer; }
+        .nav-bar { height: 50px; background: #2f3542; display: flex; justify-content: space-around; align-items: center; border-top: 1px solid #57606f; }
+        .nav-btn { background: none; border: none; color: #a4b0be; font-size: 22px; cursor: pointer; padding: 10px; width: 100%; transition: color 0.2s; }
+        .nav-btn:hover { color: #ffffff; background: rgba(255,255,255,0.05); }
+        .control-panel { margin-top: 15px; display: flex; gap: 10px; justify-content: center; max-width: 380px; margin-left: auto; margin-right: auto; }
+        .control-input { padding: 8px; border-radius: 5px; border: none; width: 60%; font-size: 14px; color: black; }
+        .control-btn { padding: 8px 15px; border: none; background: #1e90ff; color: white; border-radius: 5px; cursor: pointer; font-weight: bold; }
+        .control-btn:hover { background: #3742fa; }
+        .scroll-btn { background: #ffa502; }
+        .scroll-btn:hover { background: #ff7f50; }
+        .ui-element { position: absolute; box-sizing: border-box; display: flex; align-items: center; justify-content: center; font-size: 10px; overflow: hidden; word-break: break-all; padding: 2px; text-align: center; font-weight: bold; }
+        .clickable-border { border: 1px solid #ffa502; background: rgba(255, 165, 2, 0.15); color: #d35400; }
+        .editable-border { border: 1px solid #1e90ff; background: rgba(30, 144, 255, 0.15); color: #0984e3; }
+        .text-only { border: 1px dashed #6f11d1; background: rgba(111, 17, 209, 0.05); color: #6f11d1; }
+    </style>
+    <script>
+        let currentPhoneWidth = 1080;
+        let currentPhoneHeight = 2400;
+        const WEB_WIDTH = 360;
+        const WEB_HEIGHT = 690; 
+        let lastTimestamp = 0;
+
+        async function refreshScreenData() {
+            try {
+                let now = Date.now();
+                let res = await fetch('/get_screen?t=' + now);
+                let data = await res.json();
+                
+                if (data.timestamp && data.timestamp < lastTimestamp) return; 
+                if (data.timestamp) lastTimestamp = data.timestamp;
+
+                if(data.active_app) {
+                    document.getElementById('app-header').innerText = "Active App: " + data.active_app;
+                }
+
+                if (!data.visible_items) return;
+
+                currentPhoneWidth = data.screen_width || 1080;
+                currentPhoneHeight = data.screen_height || 2400;
+
+                let screen = document.getElementById('screen-area');
+                screen.innerHTML = ''; 
+
+                let scaleX = WEB_WIDTH / currentPhoneWidth;
+                let scaleY = WEB_HEIGHT / currentPhoneHeight;
+
+                data.visible_items.forEach(item => {
+                    let div = document.createElement('div');
+                    div.className = 'ui-element';
+                    div.style.left = (item.exact_location.left * scaleX) + 'px';
+                    div.style.top = (item.exact_location.top * scaleY) + 'px';
+                    div.style.width = (item.width * scaleX) + 'px';
+                    div.style.height = (item.height * scaleY) + 'px';
+                    
+                    let displayName = item.text_or_title || item.what_is_this.split('.').pop();
+                    div.innerText = displayName;
+
+                    if (item.can_click) div.classList.add('clickable-border');
+                    else if (item.can_type) div.classList.add('editable-border');
+                    else div.classList.add('text-only');
+
+                    div.onclick = async (e) => {
+                        e.stopPropagation(); 
+                        await sendAdminAction('CLICK', item.click_x, item.click_y);
+                    };
+                    screen.appendChild(div);
+                });
+            } catch(e) {}
+        }
+
+        setInterval(refreshScreenData, 400);
+
+        document.addEventListener('DOMContentLoaded', () => {
+            document.getElementById('screen-area').addEventListener('click', async function(event) {
+                if(event.target !== this) return;
+                let rect = this.getBoundingClientRect();
+                let clickX = event.clientX - rect.left;
+                let clickY = event.clientY - rect.top;
+                let realX = clickX * (currentPhoneWidth / WEB_WIDTH);
+                let realY = clickY * (currentPhoneHeight / WEB_HEIGHT);
+                await sendAdminAction('CLICK', realX, realY);
+            });
+        });
+
+        async function submitText() {
+            let inputField = document.getElementById('text-input');
+            if(inputField.value.trim() !== "") {
+                await sendAdminAction('TYPE', 0, 0, inputField.value);
+                inputField.value = "";
+            }
+        }
+
+        async function sendAdminAction(action, x=0, y=0, text="", direction="") {
+            let now = Date.now();
+            try {
+                // फिक्स: URLSearchParams का उपयोग करके फॉर्म डेटा फॉर्मेट में भेज रहे हैं, जो नेटवर्क पर कभी फेल नहीं होता
+                let params = new URLSearchParams();
+                params.append('action', action);
+                params.append('x', Math.round(x));
+                params.append('y', Math.round(y));
+                params.append('text', text);
+                params.append('direction', direction);
+
+                await fetch('/send_command?t=' + now, {
+                    method: 'POST',
+                    body: params,
+                    headers: { 'Content-Type': 'application/x-www-form-urlencoded' }
+                });
+            } catch(e) {}
+        }
+    </script>
+</head>
+<body>
+    <h2>लाइव स्क्रीन कंट्रोलर पैनल</h2>
+    <div id="app-header">Connecting...</div>
+    <div class="phone-container">
+        <div class="phone-frame">
+            <div id="screen-area"></div>
+            <div class="nav-bar">
+                <button class="nav-btn" onclick="sendAdminAction('GLOBAL_BACK')">◀</button>
+                <button class="nav-btn" onclick="sendAdminAction('GLOBAL_HOME')">●</button>
+                <button class="nav-btn" onclick="sendAdminAction('GLOBAL_RECENTS')">■</button>
+            </div>
+        </div>
+        <div class="control-panel">
+            <input type="text" id="text-input" class="control-input" placeholder="Type text here...">
+            <button class="control-btn" onclick="submitText()">Send Text</button>
+        </div>
+        <div class="control-panel" style="margin-top: 5px;">
+            <button class="control-btn scroll-btn" onclick="sendAdminAction('SCROLL', 0, 0, '', 'UP')">▲ Scroll Up</button>
+            <button class="control-btn scroll-btn" onclick="sendAdminAction('SCROLL', 0, 0, '', 'DOWN')">▼ Scroll Down</button>
+        </div>
+    </div>
+</body>
+</html>
+"""
+
+def get_no_cache_headers():
+    return {
+        "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+        "Pragma": "no-cache"
+    }
+
+@app.get("/", response_class=HTMLResponse)
+async def index():
+    return HTMLResponse(content=WEB_UI, headers=get_no_cache_headers())
+
+@app.post("/sync")
+async def sync(request: Request):
+    global latest_screen_data
+    try:
+        data = await request.json()
+        if data:
+            latest_screen_data = data
+            latest_screen_data['timestamp'] = int(time.time() * 1000)
+    except Exception:
+        pass
+    return JSONResponse(content={"status": "synced"})
+
+@app.get("/get_screen")
+async def get_screen():
+    return JSONResponse(content=latest_screen_data, headers=get_no_cache_headers())
+
+@app.post("/send_command")
+async def send_command(request: Request):
+    global pending_command
+    try:
+        form_data = await request.form()
+        if form_data:
+            pending_command = dict(form_data)
+            print(f"Command Received successfully: {pending_command}")
+    except Exception as e:
+        print(f"Error: {e}")
+    return JSONResponse(content={"status": "queued"}, headers=get_no_cache_headers())
+
+@app.get("/get_command")
+async def get_command():
+    global pending_command
+    # 100% फिक्स: अगर कोई कमांड नहीं है, तो पुराना फ्लैस्क सर्वर खाली स्ट्रिंग "" भेजता था, {} नहीं।
+    # ऐप को ठीक वही पुराना फॉर्मेट वापस दे रहे हैं ताकि वह क्रैश या इग्नोर न करे।
+    if pending_command and "action" in pending_command:
+        cmd = dict(pending_command)
+        pending_command = {}
+        return JSONResponse(content=cmd, headers=get_no_cache_headers())
+    
+    # कोई कमांड नहीं होने पर फ्लैस्क जैसा प्योर एम्प्टी स्ट्रिंग रिपॉन्स
+    return HTMLResponse(content="", headers=get_no_cache_headers())
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=5000)
